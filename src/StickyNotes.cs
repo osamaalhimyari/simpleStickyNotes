@@ -30,6 +30,10 @@ namespace StickyNotes
         public List<string> Files { get; set; }
         /// True: this note stays above every window. False: it lives on the desktop.
         public bool Pinned { get; set; }
+        /// "done", "canceled", or null while the note is open. Closed notes live in the history.
+        public string Status { get; set; }
+        /// When the note was marked done or canceled ("yyyy-MM-dd HH:mm").
+        public string ClosedAt { get; set; }
     }
 
     /// A group window: notes dropped on it are stacked inside it, in this order.
@@ -309,7 +313,7 @@ namespace StickyNotes
         readonly App app;
         readonly Panel header;
         readonly TextBox box;
-        readonly IconButton addBtn, colorBtn, delBtn, attachBtn, pinBtn, groupBtn;
+        readonly IconButton addBtn, colorBtn, delBtn, attachBtn, pinBtn, groupBtn, doneBtn, cancelBtn;
         /// The group this note sits in, or null when it is a window of its own.
         public GroupForm Group;
         bool pressed, dragging;
@@ -353,6 +357,11 @@ namespace StickyNotes
             groupBtn = new IconButton("", "Put this note in a new group", tt);
             groupBtn.Click += delegate { app.GroupFromNote(this, null); };
             header.Controls.Add(groupBtn);
+            doneBtn = new IconButton("", "Done: move this note to the history", tt);
+            cancelBtn = new IconButton("", "Cancel: move this note to the history", tt);
+            doneBtn.Click += delegate { app.CloseNote(this, "done"); };
+            cancelBtn.Click += delegate { app.CloseNote(this, "canceled"); };
+            header.Controls.Add(doneBtn); header.Controls.Add(cancelBtn);
             ApplyPin();
             header.Controls.Add(addBtn); header.Controls.Add(colorBtn); header.Controls.Add(delBtn);
             header.Resize += delegate { LayoutButtons(); };
@@ -421,6 +430,8 @@ namespace StickyNotes
             delBtn.Location = new Point(header.Width - bw - Ui.S(6), y);
             colorBtn.Location = new Point(delBtn.Left - bw, y);
             attachBtn.Location = new Point(colorBtn.Left - bw, y);
+            cancelBtn.Location = new Point(attachBtn.Left - bw, y);
+            doneBtn.Location = new Point(cancelBtn.Left - bw, y);
             addBtn.Location = new Point(Ui.S(6), y);
             pinBtn.Location = new Point(addBtn.Right, y);
             groupBtn.Location = new Point(pinBtn.Right, y);
@@ -630,6 +641,17 @@ namespace StickyNotes
             return (c >= (char)0x0590 && c <= (char)0x08FF) || (c >= (char)0xFB1D && c <= (char)0xFDFF) || (c >= (char)0xFE70 && c <= (char)0xFEFF);
         }
 
+        /// The same rule as the note's own text box: the first letter decides the direction.
+        public static bool IsRtlText(string t)
+        {
+            foreach (char c in t ?? "")
+            {
+                if (IsRtlChar(c)) return true;
+                if (char.IsLetter(c)) return false;
+            }
+            return false;
+        }
+
         // Arabic/Hebrew notes read right-to-left, decided by the first letter typed.
         void UpdateDirection()
         {
@@ -804,7 +826,7 @@ namespace StickyNotes
         static readonly int M = Ui.S(14);        // room around the panel for the shadow (also the resize edge)
         static readonly int Radius = Ui.S(12);
         static readonly int Edge = Ui.S(3);      // resize edge reaches this far into the panel (clear of the scrollbar)
-        bool hoverDel, pressDel, hoverThumb, dragThumb;
+        bool hoverDel, pressDel, hoverHist, pressHist, hoverThumb, dragThumb;
         int dragOffset;
 
         public GroupChrome(GroupForm group)
@@ -844,6 +866,11 @@ namespace StickyNotes
         Rectangle DelRect
         {
             get { var p = Panel; int s = Ui.S(30); return new Rectangle(p.Right - Ui.S(8) - s, p.Y + (GroupForm.HeaderH - s) / 2, s, s); }
+        }
+        /// The history button, just left of the delete button.
+        Rectangle HistRect
+        {
+            get { var d = DelRect; return new Rectangle(d.X - d.Width - Ui.S(2), d.Y, d.Width, d.Height); }
         }
         Rectangle Track
         {
@@ -954,6 +981,18 @@ namespace StickyNotes
                         g.DrawString("\uE74D", f, b, new RectangleF(dr.X, dr.Y + 1, dr.Width, dr.Height), sf);
                     }
 
+                    // History button.
+                    var hr = HistRect;
+                    if (hoverHist)
+                        using (var hp = RoundRect(hr, Ui.S(6)))
+                        using (var b = new SolidBrush(Color.FromArgb(pressHist ? 34 : 20, 0, 0, 0))) g.FillPath(b, hp);
+                    using (var f = new Font("Segoe MDL2 Assets", 9.5f))
+                    using (var b = new SolidBrush(Color.FromArgb(hoverHist ? 230 : 170, ink)))
+                    {
+                        var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                        g.DrawString("\uE81C", f, b, new RectangleF(hr.X, hr.Y + 1, hr.Width, hr.Height), sf);
+                    }
+
                     if (count == 0)
                     {
                         // Empty: a dashed drop area with a hint.
@@ -979,10 +1018,10 @@ namespace StickyNotes
         }
 
         // ---- mouse ----
-        void SetHover(bool del, bool thumb)
+        void SetHover(bool del, bool hist, bool thumb)
         {
-            if (del == hoverDel && thumb == hoverThumb) return;
-            hoverDel = del; hoverThumb = thumb; Redraw();
+            if (del == hoverDel && hist == hoverHist && thumb == hoverThumb) return;
+            hoverDel = del; hoverHist = hist; hoverThumb = thumb; Redraw();
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -997,8 +1036,9 @@ namespace StickyNotes
             }
             int edge = EdgeAt(e.Location);
             bool del = edge == 0 && DelRect.Contains(e.Location);
+            bool hist = edge == 0 && HistRect.Contains(e.Location);
             bool onTrack = edge == 0 && hasThumb && Track.Contains(e.Location);
-            SetHover(del, onTrack);
+            SetHover(del, hist, onTrack);
             switch (edge)
             {
                 case 13: case 17: Cursor = Cursors.SizeNWSE; break;
@@ -1006,13 +1046,13 @@ namespace StickyNotes
                 case 10: case 11: Cursor = Cursors.SizeWE; break;
                 case 12: case 15: Cursor = Cursors.SizeNS; break;
                 default:
-                    Cursor = del || onTrack ? Cursors.Default
+                    Cursor = del || hist || onTrack ? Cursors.Default
                            : e.Y < Panel.Y + GroupForm.HeaderH ? Cursors.SizeAll : Cursors.Default;
                     break;
             }
         }
 
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (!dragThumb) SetHover(false, false); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (!dragThumb) SetHover(false, false, false); }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
@@ -1021,6 +1061,7 @@ namespace StickyNotes
             int edge = EdgeAt(e.Location);
             if (edge != 0) { MoveOrSize(edge); return; }
             if (DelRect.Contains(e.Location)) { pressDel = true; Redraw(); return; }
+            if (HistRect.Contains(e.Location)) { pressHist = true; Redraw(); return; }
             Rectangle th; int max, travel;
             if (Thumb(out th, out max, out travel) && Track.Contains(e.Location))
             {
@@ -1043,6 +1084,11 @@ namespace StickyNotes
             {
                 pressDel = false; Redraw();
                 if (DelRect.Contains(e.Location)) group.Delete();
+            }
+            if (pressHist)
+            {
+                pressHist = false; Redraw();
+                if (HistRect.Contains(e.Location)) group.ShowHistory();
             }
         }
 
@@ -1216,6 +1262,8 @@ namespace StickyNotes
 
         public void Delete() { app.DeleteGroup(this); }
 
+        public void ShowHistory() { app.ShowHistory(); }
+
         void SyncList()
         {
             Data.Notes = Notes.Select(n => n.Data.Id).ToList();
@@ -1253,6 +1301,122 @@ namespace StickyNotes
         }
     }
 
+    /// The history: every note marked done or canceled, from all groups and the desktop,
+    /// newest first. A note can be restored to the desktop from here.
+    public class HistoryForm : Form
+    {
+        readonly App app;
+        readonly ToolTip tips = new ToolTip();
+        readonly Label title;
+        readonly FlowLayoutPanel list;
+
+        public HistoryForm(App app)
+        {
+            this.app = app;
+            Text = "Sticky Notes history";
+            StartPosition = FormStartPosition.CenterScreen;
+            Size = new Size(Ui.S(380), Ui.S(520));
+            MinimumSize = new Size(Ui.S(300), Ui.S(260));
+            BackColor = ColorTranslator.FromHtml("#F2F4F9");
+            Font = new Font("Segoe UI", 9f);
+
+            list = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false,
+                AutoScroll = true, BackColor = BackColor,
+                Padding = new Padding(Ui.S(12), Ui.S(4), Ui.S(12), Ui.S(12))
+            };
+            list.Resize += delegate { SizeRows(); };
+
+            var top = new Panel { Dock = DockStyle.Top, Height = Ui.S(48), BackColor = BackColor };
+            title = new Label { Text = "History", Font = new Font("Segoe UI Semibold", 10.5f), AutoSize = true, Location = new Point(Ui.S(14), Ui.S(13)) };
+            var refresh = new IconButton("", "Refresh the list", tips);
+            refresh.Click += delegate { Reload(); };
+            top.Controls.Add(title); top.Controls.Add(refresh);
+            top.Resize += delegate { refresh.Location = new Point(top.Width - refresh.Width - Ui.S(10), (top.Height - refresh.Height) / 2); };
+
+            Controls.Add(list); // added before the top bar so the bar docks above it
+            Controls.Add(top);
+        }
+
+        /// Rebuilds the list from the notes that are done or canceled now.
+        public void Reload()
+        {
+            var items = app.ClosedNotes();
+            title.Text = "History (" + items.Count + ")";
+            list.SuspendLayout();
+            foreach (Control c in list.Controls.Cast<Control>().ToArray()) c.Dispose();
+            list.Controls.Clear();
+            if (items.Count == 0)
+                list.Controls.Add(new Label
+                {
+                    Text = "No done or canceled notes yet.", AutoSize = true, Margin = new Padding(Ui.S(2), Ui.S(10), 0, 0),
+                    ForeColor = ColorTranslator.FromHtml("#2B313C")
+                });
+            foreach (var n in items) list.Controls.Add(MakeRow(n));
+            list.ResumeLayout();
+            SizeRows();
+        }
+
+        void SizeRows()
+        {
+            int w = Math.Max(Ui.S(200), list.ClientSize.Width - list.Padding.Horizontal);
+            foreach (Control c in list.Controls) if (c is Panel) c.Width = w;
+        }
+
+        Panel MakeRow(NoteData n)
+        {
+            var pal = Palette.Get(n.Color);
+            bool done = n.Status == "done";
+            var row = new Panel { BackColor = pal.Body, Height = Ui.S(60), Margin = new Padding(0, 0, 0, Ui.S(8)) };
+
+            var status = new Label
+            {
+                Text = done ? "" : "", Font = new Font("Segoe MDL2 Assets", 10f),
+                ForeColor = done ? ColorTranslator.FromHtml("#2E7D32") : ColorTranslator.FromHtml("#B23B3B"),
+                TextAlign = ContentAlignment.MiddleCenter
+            };
+            tips.SetToolTip(status, done ? "Done" : "Canceled");
+
+            string first = FirstLine(n.Text);
+            var text = new Label
+            {
+                Text = first, AutoEllipsis = true, Font = new Font("Segoe UI", 10f), ForeColor = pal.Text,
+                RightToLeft = NoteForm.IsRtlText(first) ? RightToLeft.Yes : RightToLeft.No
+            };
+            var when = new Label
+            {
+                Text = (done ? "Done" : "Canceled") + "  ·  " + (n.ClosedAt ?? ""),
+                Font = new Font("Segoe UI", 8.5f), ForeColor = pal.Text, AutoEllipsis = true
+            };
+
+            var restore = new IconButton("", "Restore to the desktop", tips) { ForeColor = pal.Text };
+            restore.Click += delegate { app.RestoreNote(n); BeginInvoke(new Action(Reload)); };
+
+            row.Controls.Add(status); row.Controls.Add(text); row.Controls.Add(when); row.Controls.Add(restore);
+            row.Resize += delegate
+            {
+                int h = row.ClientSize.Height, w = row.ClientSize.Width;
+                status.SetBounds(0, 0, Ui.S(34), h);
+                restore.Location = new Point(w - restore.Width - Ui.S(6), (h - restore.Height) / 2);
+                int x = Ui.S(34), tw = Math.Max(Ui.S(40), restore.Left - x - Ui.S(6));
+                text.SetBounds(x, Ui.S(9), tw, Ui.S(22));
+                when.SetBounds(x, Ui.S(31), tw, Ui.S(18));
+            };
+            return row;
+        }
+
+        static string FirstLine(string t)
+        {
+            foreach (var line in (t ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var s = line.Trim();
+                if (s.Length > 0) return s;
+            }
+            return "(empty note)";
+        }
+    }
+
     public class App : ApplicationContext
     {
         readonly List<NoteData> notes;
@@ -1287,9 +1451,9 @@ namespace StickyNotes
 
             groups = Store.LoadGroups();
             var grouped = new HashSet<string>(groups.Where(g => g.Notes != null).SelectMany(g => g.Notes));
-            foreach (var n in notes) Open(n, false, !grouped.Contains(n.Id));
+            foreach (var n in notes) if (!IsClosedNote(n)) Open(n, false, !grouped.Contains(n.Id));
             foreach (var g in groups) OpenGroup(g);
-            if (notes.Count == 0) NewNote(null);
+            if (!notes.Any(n => !IsClosedNote(n))) NewNote(null);
 
             // Windows 11 hides new tray icons under the "^" arrow; show ours on the taskbar
             // once Explorer has registered it (only if the user never chose otherwise).
@@ -1561,6 +1725,45 @@ namespace StickyNotes
             if (f.Group != null) { f.Group.RemoveNote(f); f.Dispose(); }
             else f.Close();
             SaveNow();
+        }
+
+        static bool IsClosedNote(NoteData n) { return !string.IsNullOrEmpty(n.Status); }
+
+        /// Marks a note done or canceled: it leaves the desktop or group and goes to the history.
+        public void CloseNote(NoteForm f, string status)
+        {
+            f.Data.Status = status;
+            f.Data.ClosedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+            forms.Remove(f);
+            if (f.Group != null) { f.Group.RemoveNote(f); f.Dispose(); }
+            else f.Close();
+            SaveNow();
+            if (history != null && !history.IsDisposed) history.Reload();
+        }
+
+        /// The closed notes from every group and the desktop, newest first.
+        public List<NoteData> ClosedNotes()
+        {
+            return notes.Where(IsClosedNote).OrderByDescending(n => n.ClosedAt ?? "").ToList();
+        }
+
+        /// Reopens a closed note as a desktop note, where it was last.
+        public void RestoreNote(NoteData n)
+        {
+            if (!IsClosedNote(n)) return;
+            n.Status = null; n.ClosedAt = null;
+            Open(n, true);
+            SaveNow();
+        }
+
+        HistoryForm history;
+
+        public void ShowHistory()
+        {
+            if (history == null || history.IsDisposed) history = new HistoryForm(this);
+            history.Reload();
+            if (!history.Visible) history.Show();
+            history.Activate();
         }
 
         public void ShowAll()
